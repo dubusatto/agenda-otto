@@ -12,6 +12,7 @@ import { useRouter } from 'next/navigation';
 import { createPortal } from 'react-dom';
 import { useDroppable } from '@dnd-kit/core';
 import { updateScheduledTaskTime, createCalendarProfile } from '@/lib/actions';
+import { computeMonthlyRecurringCounts } from '@/lib/monthlyCounter';
 import {
   DEFAULT_PROFILE_NAME,
   GOOGLE_PROFILE_NAME,
@@ -114,6 +115,7 @@ export default function CalendarGrid({
   const [selectedEvent, setSelectedEvent] = useState<CalendarEvent | null>(null);
   const [newTaskSlot, setNewTaskSlot] = useState<{start: Date, end: Date} | null>(null);
   const [optimisticOverrides, setOptimisticOverrides] = useState<Record<string, Partial<CalendarEvent>>>({});
+  const [optimisticDeletedPrefixes, setOptimisticDeletedPrefixes] = useState<{ id: string; matchSeries: boolean }[]>([]);
   const [localAddedProfiles, setLocalAddedProfiles] = useState<ProfileOption[]>([]);
   const [isAddingProfile, setIsAddingProfile] = useState(false);
   const [newProfileName, setNewProfileName] = useState('');
@@ -206,12 +208,37 @@ export default function CalendarGrid({
     });
   };
 
-  const displayEvents = React.useMemo(() => {
-    const withOverrides = events.map(ev =>
+  const mergedEvents = React.useMemo(() => {
+    const visibleEvents =
+      optimisticDeletedPrefixes.length === 0
+        ? events
+        : events.filter((ev) => {
+            return !optimisticDeletedPrefixes.some((del) => {
+              if (!del.matchSeries) return ev.id === del.id;
+              const baseId = del.id.split('-')[0];
+              return ev.id === baseId || ev.id.startsWith(`${baseId}-`);
+            });
+          });
+
+    return visibleEvents.map(ev =>
       optimisticOverrides[ev.id] ? { ...ev, ...optimisticOverrides[ev.id] } : ev
     );
-    return filterEventsByProfiles(withOverrides, activeProfiles);
-  }, [events, optimisticOverrides, activeProfiles]);
+  }, [events, optimisticOverrides, optimisticDeletedPrefixes]);
+
+  const displayEvents = React.useMemo(
+    () => filterEventsByProfiles(mergedEvents, activeProfiles),
+    [mergedEvents, activeProfiles]
+  );
+
+  const monthlyTaskCounts = React.useMemo(
+    () => computeMonthlyRecurringCounts(mergedEvents, date),
+    [mergedEvents, date]
+  );
+
+  const monthLabel = React.useMemo(() => {
+    const raw = date.toLocaleDateString('pt-BR', { month: 'short', year: 'numeric' });
+    return raw.charAt(0).toUpperCase() + raw.slice(1).replace('.', '');
+  }, [date]);
 
   const handleOptimisticEventUpdate = React.useCallback(
     (eventId: string, patch: Partial<CalendarEvent>) => {
@@ -226,6 +253,48 @@ export default function CalendarGrid({
     []
   );
 
+  const handleOptimisticSeriesUpdate = React.useCallback(
+    (baseTaskId: string, patch: Partial<CalendarEvent>) => {
+      setOptimisticOverrides((prev) => {
+        const next = { ...prev };
+        for (const ev of events) {
+          if (ev.id === baseTaskId || ev.id.startsWith(`${baseTaskId}-`)) {
+            next[ev.id] = { ...(next[ev.id] || {}), ...patch };
+          }
+        }
+        return next;
+      });
+      setSelectedEvent((prev) =>
+        prev && (prev.id === baseTaskId || prev.id.startsWith(`${baseTaskId}-`))
+          ? { ...prev, ...patch }
+          : prev
+      );
+    },
+    [events]
+  );
+
+  const handleOptimisticEventDelete = React.useCallback(
+    (eventId: string, matchSeries: boolean = false) => {
+      setOptimisticDeletedPrefixes((prev) => [...prev, { id: eventId, matchSeries }]);
+    },
+    []
+  );
+
+  const handleOptimisticRollback = React.useCallback(
+    (eventId: string, previousEvent?: CalendarEvent) => {
+      setOptimisticDeletedPrefixes((prev) => prev.filter((d) => d.id !== eventId));
+      setOptimisticOverrides((prev) => {
+        const next = { ...prev };
+        delete next[eventId];
+        return next;
+      });
+      if (previousEvent) {
+        setSelectedEvent((prev) => (prev && prev.id === eventId ? previousEvent : prev));
+      }
+    },
+    []
+  );
+
   // Switch to Day view automatically on mobile screens (portrait or landscape) so columns aren't squished
   React.useEffect(() => {
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
@@ -236,6 +305,7 @@ export default function CalendarGrid({
   // Sync selected event when server data updates
   React.useEffect(() => {
     setOptimisticOverrides({});
+    setOptimisticDeletedPrefixes([]);
     if (selectedEvent) {
       const updated = events.find(e => e.id === selectedEvent.id);
       if (updated) setSelectedEvent(updated);
@@ -381,6 +451,31 @@ export default function CalendarGrid({
         )}
       </div>
 
+      {/* Barra de Contador Mensal de Tarefas Recorrentes */}
+      {monthlyTaskCounts.length > 0 && (
+        <div className="flex items-center gap-2 flex-wrap pb-2 mb-2 border-b border-gray-100 shrink-0">
+          <span className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+            📊 {monthLabel}
+          </span>
+          {monthlyTaskCounts.map((item) => (
+            <div
+              key={item.baseTaskId}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-gray-50 border border-gray-200 text-gray-700 shadow-2xs"
+              title={`${item.title}: ${item.completedCount} concluída(s) em ${monthLabel}`}
+            >
+              <span
+                className="w-2.5 h-2.5 rounded-full shrink-0"
+                style={{ backgroundColor: item.color }}
+              />
+              <span className="max-w-[140px] truncate">{item.title}</span>
+              <span className="font-mono font-extrabold text-xs bg-white border border-gray-200 text-gray-900 px-1.5 py-0.2 rounded-full">
+                {item.completedCount}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="flex-1 min-h-0">
       <DnDCalendar
         localizer={localizer}
@@ -439,6 +534,9 @@ export default function CalendarGrid({
         event={selectedEvent}
         profiles={allProfiles}
         onOptimisticUpdate={handleOptimisticEventUpdate}
+        onOptimisticSeriesUpdate={handleOptimisticSeriesUpdate}
+        onOptimisticDelete={handleOptimisticEventDelete}
+        onOptimisticRollback={handleOptimisticRollback}
       />
       <CreateTaskModal
         isOpen={!!newTaskSlot}

@@ -17,9 +17,10 @@ model ScheduledTask {
   exdates      DateTime[]
   color        String?
   profile      String   @default("Trabalho")
-  completed    Boolean  @default(false)
-  hasCounter   Boolean  @default(false)
-  userEmail    String
+  completed         Boolean  @default(false)
+  hasCounter        Boolean  @default(false)
+  hasMonthlyCounter Boolean  @default(false)
+  userEmail         String
   
   instances    TaskInstance[]
 

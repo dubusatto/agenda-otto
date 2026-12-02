@@ -4,7 +4,28 @@ import { prisma } from "@/lib/db";
 import { getServerSession } from "next-auth/next";
 import { authOptions } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
-import { syncCurriculoMd, syncOfficialCurriculumMd } from "@/lib/curriculoSync";
+import { after } from "next/server";
+import { scheduleCurriculoSync, syncOfficialCurriculumMd } from "@/lib/curriculoSync";
+import { invalidateGoogleTasksCache } from "@/lib/google";
+
+function runInBackground(fn: () => Promise<unknown>): void {
+  if (process.env.NODE_ENV === "test" || process.env.VITEST) {
+    return;
+  }
+  try {
+    after(async () => {
+      try {
+        await fn();
+      } catch (err) {
+        console.warn("Background task failed:", (err as Error)?.message);
+      }
+    });
+  } catch {
+    void fn().catch((err) => {
+      console.warn("Background task failed:", (err as Error)?.message);
+    });
+  }
+}
 import {
   applyCurriculumPatch,
   runCurriculumAnalysisForUser,
@@ -284,7 +305,6 @@ export async function toggleScheduledTaskCompletion(id: string, completed: boole
     ]);
   }
 
-  await syncCurriculoMd();
   revalidatePath("/");
   return task;
 }
@@ -342,7 +362,7 @@ export async function deleteScheduledTask(id: string) {
     where: { id: baseId }
   });
 
-  await syncCurriculoMd();
+  scheduleCurriculoSync();
   revalidatePath("/");
 }
 
@@ -366,6 +386,7 @@ export async function updateGoogleTask(taskListId: string, taskId: string, updat
     throw new Error(`Failed to update task: ${res.statusText}`);
   }
 
+  invalidateGoogleTasksCache(session.user?.email || undefined);
   revalidatePath("/");
   return res.json();
 }
@@ -374,14 +395,13 @@ export async function startTimeTracking(id: string) {
   const session = await getServerSession(authOptions);
   if (!session || !session.user?.email) throw new Error("Unauthorized");
 
-  await autoCloseStaleTimeEntries(session.user.email);
-
+  const userEmail = session.user.email;
   const [baseId, dateString] = id.split('-');
   const task = await prisma.scheduledTask.findUnique({ 
     where: { id: baseId },
-    include: { instances: true }
+    ...(dateString ? {} : { include: { instances: { take: 1 } } })
   });
-  if (!task || task.userEmail !== session.user.email) throw new Error("Unauthorized");
+  if (!task || task.userEmail !== userEmail) throw new Error("Unauthorized");
 
   let instance;
   if (dateString) {
@@ -393,8 +413,9 @@ export async function startTimeTracking(id: string) {
     });
   } else {
     // Non-recurring task - grab first or create one
-    if (task.instances.length > 0) {
-      instance = task.instances[0];
+    const existingInstances = (task as any).instances || [];
+    if (existingInstances.length > 0) {
+      instance = existingInstances[0];
     } else {
       instance = await prisma.taskInstance.create({
         data: { scheduledTaskId: baseId, instanceDate: task.start }
@@ -409,7 +430,7 @@ export async function startTimeTracking(id: string) {
     }
   });
   
-  await syncCurriculoMd();
+  runInBackground(() => autoCloseStaleTimeEntries(userEmail));
   revalidatePath("/");
 }
 
@@ -504,7 +525,7 @@ export async function addCheckIn(id: string, note: string) {
           note
         }
       });
-      await syncCurriculoMd();
+      scheduleCurriculoSync();
       revalidatePath("/");
     }
   }
@@ -528,6 +549,7 @@ export async function createGoogleTask(title: string, taskListId: string = '@def
     throw new Error(`Failed to create task: ${res.statusText}`);
   }
 
+  invalidateGoogleTasksCache(session.user?.email || undefined);
   revalidatePath("/");
   return res.json();
 }
@@ -557,7 +579,7 @@ export async function deleteCheckIn(checkInId: string) {
     where: { id: checkInId }
   });
 
-  await syncCurriculoMd();
+  scheduleCurriculoSync();
   revalidatePath("/");
 }
 
@@ -608,7 +630,7 @@ export async function toggleCheckInLunchDiscount(checkInId: string) {
     data: { hasLunchDiscount: nextValue }
   });
 
-  await syncCurriculoMd();
+  scheduleCurriculoSync();
   revalidatePath("/");
 }
 
@@ -623,6 +645,7 @@ export async function createGoogleTaskList(title: string) {
   });
   if (!res.ok) throw new Error(`Failed to create task list`);
   
+  invalidateGoogleTasksCache(session.user?.email || undefined);
   revalidatePath("/");
   return res.json();
 }
@@ -637,7 +660,7 @@ export async function deleteGoogleTaskList(taskListId: string) {
   });
   if (!res.ok) throw new Error(`Failed to delete task list`);
   
-  await syncCurriculoMd();
+  invalidateGoogleTasksCache(session.user?.email || undefined);
   revalidatePath("/");
 }
 
@@ -651,7 +674,7 @@ export async function deleteGoogleTask(taskListId: string, taskId: string) {
   });
   if (!res.ok) throw new Error(`Failed to delete task`);
   
-  await syncCurriculoMd();
+  invalidateGoogleTasksCache(session.user?.email || undefined);
   revalidatePath("/");
 }
 
@@ -668,7 +691,7 @@ export async function clearOldCompletedTasks(tasks: {taskListId: string, taskId:
   );
   
   await Promise.allSettled(promises);
-  await syncCurriculoMd();
+  invalidateGoogleTasksCache(session.user?.email || undefined);
   revalidatePath("/");
 }
 
@@ -696,7 +719,7 @@ export async function cancelScheduledTaskInstance(id: string) {
     where: { scheduledTaskId: baseId, instanceDate: instanceDate }
   });
 
-  await syncCurriculoMd();
+  scheduleCurriculoSync();
   revalidatePath("/");
 }
 
@@ -747,7 +770,7 @@ export async function extractScheduledTaskInstance(id: string, newStart: Date, n
     });
   }
 
-  await syncCurriculoMd();
+  scheduleCurriculoSync();
   revalidatePath("/");
 }
 
@@ -821,7 +844,6 @@ export async function deleteAlarm(id: string) {
   if (!alarm || alarm.userEmail !== session.user.email) throw new Error("Unauthorized");
 
   await prisma.alarm.delete({ where: { id } });
-  await syncCurriculoMd();
   revalidatePath("/");
 }
 
@@ -837,7 +859,6 @@ export async function toggleAlarm(id: string, enabled: boolean) {
     data: { enabled }
   });
 
-  await syncCurriculoMd();
   revalidatePath("/");
 }
 
@@ -872,6 +893,28 @@ export async function toggleScheduledTaskCounterMode(id: string, hasCounter: boo
   const updated = await prisma.scheduledTask.update({
     where: { id: baseId },
     data: { hasCounter }
+  });
+
+  revalidatePath("/");
+  return updated;
+}
+
+export async function toggleScheduledTaskMonthlyCounter(
+  id: string,
+  hasMonthlyCounter: boolean
+) {
+  const session = await getServerSession(authOptions);
+  if (!session || !session.user?.email) throw new Error("Unauthorized");
+
+  const baseId = id.split("-")[0];
+  const task = await prisma.scheduledTask.findUnique({ where: { id: baseId } });
+  if (!task || task.userEmail !== session.user.email) {
+    throw new Error("Unauthorized");
+  }
+
+  const updated = await prisma.scheduledTask.update({
+    where: { id: baseId },
+    data: { hasMonthlyCounter },
   });
 
   revalidatePath("/");
@@ -953,7 +996,7 @@ export async function setScheduledTaskCount(id: string, targetCount: number) {
     }
   }
 
-  await syncCurriculoMd();
+  scheduleCurriculoSync();
   revalidatePath("/");
 }
 
@@ -1046,7 +1089,7 @@ export async function adjustScheduledTaskCount(id: string, delta: number) {
     }
   }
 
-  await syncCurriculoMd();
+  scheduleCurriculoSync();
   revalidatePath("/");
 }
 

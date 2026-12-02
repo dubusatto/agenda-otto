@@ -1,7 +1,7 @@
 import { getServerSession } from "next-auth/next";
 import { redirect } from "next/navigation";
 import { authOptions } from "@/lib/auth";
-import { getCalendarEvents, getGoogleTasks, getGoogleTaskLists } from "@/lib/google";
+import { getCalendarEvents, getGoogleTasksAndLists } from "@/lib/google";
 import { getScheduledTasks, getCurriculumData, getCalendarProfiles } from "@/lib/actions";
 import DashboardClient from "@/components/DashboardClient";
 import ThemeToggle from "@/components/ThemeToggle";
@@ -24,15 +24,21 @@ export default async function Dashboard() {
   let customProfiles: any[] = [];
   let curriculumData: any = undefined;
   try {
+    const userScope = session.user?.email || undefined;
     if (session.accessToken) {
-      [googleEvents, tasks, taskLists, scheduledTasksData, curriculumData, customProfiles] = await Promise.all([
-        getCalendarEvents(session.accessToken, timeMin, timeMax),
-        getGoogleTasks(session.accessToken),
-        getGoogleTaskLists(session.accessToken),
+      const [calEvents, googleTasksBundle, localScheduled, curriculum, profiles] = await Promise.all([
+        getCalendarEvents(session.accessToken, timeMin, timeMax, userScope),
+        getGoogleTasksAndLists(session.accessToken, userScope),
         getScheduledTasks(),
         getCurriculumData(),
         getCalendarProfiles()
       ]);
+      googleEvents = calEvents;
+      tasks = googleTasksBundle.tasks;
+      taskLists = googleTasksBundle.taskLists;
+      scheduledTasksData = localScheduled;
+      curriculumData = curriculum;
+      customProfiles = profiles;
     } else {
       [scheduledTasksData, curriculumData, customProfiles] = await Promise.all([
         getScheduledTasks(),

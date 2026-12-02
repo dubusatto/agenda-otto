@@ -12,6 +12,7 @@ export interface ScheduledTaskInput {
   profile?: string | null;
   completed?: boolean;
   hasCounter?: boolean;
+  hasMonthlyCounter?: boolean;
   rrule?: string | null;
   exdates?: Date[];
   instances?: {
@@ -67,6 +68,7 @@ export function expandScheduledTaskOccurrences(
   timeMax: Date | string
 ): CalendarEvent[] {
   const hasCounter = !!st.hasCounter;
+  const hasMonthlyCounter = !!st.hasMonthlyCounter;
 
   const nonRecurringInstance =
     st.instances && st.instances.length > 0
@@ -94,6 +96,7 @@ export function expandScheduledTaskOccurrences(
     backgroundColor: st.color || getSemanticColor(st.googleTaskId),
     completed: isCompleted,
     hasCounter,
+    hasMonthlyCounter,
     count: nonRecurringCount,
     totalCount: baseMonthlyCount,
     rrule: st.rrule || undefined,
@@ -137,6 +140,7 @@ export function expandScheduledTaskOccurrences(
           end: new Date(date.getTime() + duration),
           completed: instCompleted,
           hasCounter,
+          hasMonthlyCounter,
           count: instCount,
           totalCount: monthlyTotalCount,
           timeEntries: instance?.timeEntries || [],

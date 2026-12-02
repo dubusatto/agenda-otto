@@ -1,6 +1,24 @@
 import fs from 'fs';
 import path from 'path';
+import { after } from 'next/server';
 import { prisma } from '@/lib/db';
+
+/**
+ * Agenda a sincronização do CURRICULO-DIARIO.md para rodar em background
+ * após a resposta HTTP da Server Action, sem bloquear o clique do usuário.
+ */
+export function scheduleCurriculoSync(): void {
+  if (process.env.NODE_ENV === 'test' || process.env.VITEST) {
+    return;
+  }
+  try {
+    after(async () => {
+      await syncCurriculoMd();
+    });
+  } catch {
+    void syncCurriculoMd();
+  }
+}
 
 function fmtDateBR(isoOrDate: string | Date): string {
   const d = new Date(isoOrDate);

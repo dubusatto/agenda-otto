@@ -1,10 +1,11 @@
 "use client";
 
 import { CalendarEvent } from "@/lib/google";
-import { useState, useEffect, useTransition, useRef } from "react";
+import { useState, useEffect, useRef } from "react";
 import { 
   updateScheduledTaskRecurrence, 
   deleteScheduledTask, 
+  cancelScheduledTaskInstance,
   toggleScheduledTaskCompletion,
   startTimeTracking,
   stopTimeTracking,
@@ -12,9 +13,18 @@ import {
   deleteCheckIn,
   toggleCheckInLunchDiscount,
   toggleScheduledTaskCounterMode,
+  toggleScheduledTaskMonthlyCounter,
   setScheduledTaskCount,
   updateScheduledTaskProfile
 } from "@/lib/actions";
+import {
+  applyOptimisticStartSession,
+  applyOptimisticStopSession,
+  applyOptimisticAddCheckIn,
+  applyOptimisticDeleteCheckIn,
+  applyOptimisticToggleLunchDiscount,
+  applyOptimisticCompletion,
+} from "@/lib/optimisticTask";
 import { DEFAULT_PROFILES, ProfileOption, normalizeProfileName } from "@/lib/profiles";
 import {
   calculateCheckInIntervals,
@@ -93,29 +103,48 @@ export default function TaskModal({
   onClose, 
   event,
   profiles = DEFAULT_PROFILES,
-  onOptimisticUpdate
+  onOptimisticUpdate,
+  onOptimisticSeriesUpdate,
+  onOptimisticDelete,
+  onOptimisticRollback
 }: { 
   isOpen: boolean, 
   onClose: () => void, 
   event: CalendarEvent | null,
   profiles?: ProfileOption[],
-  onOptimisticUpdate?: (eventId: string, patch: Partial<CalendarEvent>) => void
+  onOptimisticUpdate?: (eventId: string, patch: Partial<CalendarEvent>) => void,
+  onOptimisticSeriesUpdate?: (baseTaskId: string, patch: Partial<CalendarEvent>) => void,
+  onOptimisticDelete?: (eventId: string, matchSeries?: boolean) => void,
+  onOptimisticRollback?: (eventId: string, previousEvent?: CalendarEvent) => void
 }) {
-  const [isPending, startTransition] = useTransition();
   const [recurrenceType, setRecurrenceType] = useState<'NONE' | 'WEEKLY'>('NONE');
   const [selectedDays, setSelectedDays] = useState<string[]>([]);
   const [checkInText, setCheckInText] = useState("");
   const [localHasCounter, setLocalHasCounter] = useState<boolean>(false);
+  const [localHasMonthlyCounter, setLocalHasMonthlyCounter] = useState<boolean>(false);
   const [localCount, setLocalCount] = useState<number>(0);
   const [localTotalCount, setLocalTotalCount] = useState<number>(0);
   const [localCompleted, setLocalCompleted] = useState<boolean>(false);
   const [localProfile, setLocalProfile] = useState<string>("Trabalho");
   const countDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const actionQueueRef = useRef<Promise<void>>(Promise.resolve());
+
+  const enqueueServerAction = (fn: () => Promise<unknown>, onError?: () => void) => {
+    actionQueueRef.current = actionQueueRef.current
+      .then(async () => {
+        await fn();
+      })
+      .catch((err) => {
+        console.error("Erro ao sincronizar ação com servidor:", err);
+        onError?.();
+      });
+  };
   
   // Sync state when modal opens
   useEffect(() => {
     if (event) {
       setLocalHasCounter(!!event.hasCounter);
+      setLocalHasMonthlyCounter(!!event.hasMonthlyCounter);
       setLocalCount(event.count || 0);
       setLocalTotalCount(event.totalCount || 0);
       setLocalCompleted(!!event.completed);
@@ -156,25 +185,26 @@ export default function TaskModal({
 
   const handleSaveRecurrence = () => {
     if (!isLocal) return;
-    
-    startTransition(async () => {
-      let rrule = null;
-      if (recurrenceType === 'WEEKLY') {
-        if (selectedDays.length === 7) {
-          rrule = 'FREQ=DAILY';
-        } else if (selectedDays.length > 0) {
-          rrule = `FREQ=WEEKLY;BYDAY=${selectedDays.join(',')}`;
-        } else {
-          // If no days selected, default to the start date's day of week
-          const startDayIndex = new Date(event.start).getDay();
-          const defaultDay = DAYS_MAP[startDayIndex === 0 ? 6 : startDayIndex - 1].id;
-          rrule = `FREQ=WEEKLY;BYDAY=${defaultDay}`;
-        }
+    let rrule: string | null = null;
+    if (recurrenceType === 'WEEKLY') {
+      if (selectedDays.length === 7) {
+        rrule = 'FREQ=DAILY';
+      } else if (selectedDays.length > 0) {
+        rrule = `FREQ=WEEKLY;BYDAY=${selectedDays.join(',')}`;
+      } else {
+        const startDayIndex = new Date(event.start).getDay();
+        const defaultDay = DAYS_MAP[startDayIndex === 0 ? 6 : startDayIndex - 1].id;
+        rrule = `FREQ=WEEKLY;BYDAY=${defaultDay}`;
       }
-      
-      await updateScheduledTaskRecurrence(event.id, rrule);
-      onClose();
-    });
+    }
+
+    const previousEvent = event;
+    onOptimisticUpdate?.(event.id, { rrule: rrule || undefined });
+    onClose();
+    enqueueServerAction(
+      () => updateScheduledTaskRecurrence(event.id, rrule),
+      () => onOptimisticRollback?.(event.id, previousEvent)
+    );
   };
 
 
@@ -186,24 +216,28 @@ export default function TaskModal({
     }
     
     if (window.confirm("Tem certeza que deseja excluir esta tarefa?")) {
-      startTransition(async () => {
-        await deleteScheduledTask(event.id);
-        onClose();
-      });
+      const previousEvent = event;
+      onOptimisticDelete?.(event.id, false);
+      onClose();
+      enqueueServerAction(
+        () => deleteScheduledTask(event.id),
+        () => onOptimisticRollback?.(event.id, previousEvent)
+      );
     }
   };
 
-  const executeDeleteRecurrence = async (type: 'THIS' | 'ALL') => {
+  const executeDeleteRecurrence = (type: 'THIS' | 'ALL') => {
     setPendingDeleteRecurrence(false);
-    startTransition(async () => {
-      if (type === 'THIS') {
-        const { cancelScheduledTaskInstance } = await import('@/lib/actions');
-        await cancelScheduledTaskInstance(event.id);
-      } else {
-        await deleteScheduledTask(event.id);
-      }
-      onClose();
-    });
+    const previousEvent = event;
+    onOptimisticDelete?.(event.id, type === 'ALL');
+    onClose();
+    enqueueServerAction(
+      () =>
+        type === 'THIS'
+          ? cancelScheduledTaskInstance(event.id)
+          : deleteScheduledTask(event.id),
+      () => onOptimisticRollback?.(event.id, previousEvent)
+    );
   };
 
   const hasRecurrenceChanged = () => {
@@ -259,18 +293,15 @@ export default function TaskModal({
                       <button
                         key={prof.name}
                         type="button"
-                        disabled={isPending}
                         onClick={() => {
                           if (isSelected) return;
+                          const previousEvent = event;
                           setLocalProfile(prof.name);
                           onOptimisticUpdate?.(event.id, { profile: prof.name });
-                          startTransition(async () => {
-                            try {
-                              await updateScheduledTaskProfile(event.id, prof.name);
-                            } catch (err) {
-                              console.error("Erro ao atualizar perfil", err);
-                            }
-                          });
+                          enqueueServerAction(
+                            () => updateScheduledTaskProfile(event.id, prof.name),
+                            () => onOptimisticRollback?.(event.id, previousEvent)
+                          );
                         }}
                         style={
                           isSelected
@@ -298,7 +329,6 @@ export default function TaskModal({
                     onClick={() => {
                       setRecurrenceType('NONE');
                     }}
-                    disabled={isPending}
                     className={`flex-1 py-1.5 px-3 rounded-md text-sm font-medium transition-all duration-200 ${recurrenceType === 'NONE' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
                   >
                     Não se repete
@@ -311,7 +341,6 @@ export default function TaskModal({
                         setSelectedDays([today]);
                       }
                     }}
-                    disabled={isPending}
                     className={`flex-1 py-1.5 px-3 rounded-md text-sm font-medium transition-all duration-200 ${recurrenceType === 'WEEKLY' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
                   >
                     Se repete
@@ -343,11 +372,53 @@ export default function TaskModal({
                 <div className="pt-2">
                   <button 
                     onClick={handleSaveRecurrence}
-                    disabled={isPending}
                     className="w-full bg-blue-600 hover:bg-blue-700 text-white py-2 rounded-xl text-sm font-bold transition shadow-sm"
                   >
                     Salvar Mudança de Recorrência
                   </button>
+                </div>
+              )}
+
+              {/* Monthly Recurring Task Counter Section (Opt-in for recurring tasks) */}
+              {event.rrule && (
+                <div className="pt-4 border-t border-gray-100">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <span className="text-sm font-semibold text-gray-700 block">
+                        📊 Contador Mensal de Tarefas
+                      </span>
+                      <span className="text-[11px] text-gray-500">
+                        Soma +1 no painel do mês ao marcar como concluída
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextVal = !localHasMonthlyCounter;
+                        const baseTaskId = event.id.split('-')[0];
+                        setLocalHasMonthlyCounter(nextVal);
+                        onOptimisticSeriesUpdate?.(baseTaskId, { hasMonthlyCounter: nextVal });
+                        enqueueServerAction(() =>
+                          toggleScheduledTaskMonthlyCounter(event.id, nextVal)
+                        );
+                      }}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-150 ease-in-out ${
+                        localHasMonthlyCounter ? 'bg-emerald-600' : 'bg-gray-200'
+                      }`}
+                      title={
+                        localHasMonthlyCounter
+                          ? 'Remover do painel de contagem mensal'
+                          : 'Acompanhar conclusões desta tarefa no mês'
+                      }
+                    >
+                      <span
+                        style={{ backgroundColor: '#ffffff' }}
+                        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full shadow-sm ring-0 transition duration-150 ease-in-out ${
+                          localHasMonthlyCounter ? 'translate-x-5' : 'translate-x-0'
+                        }`}
+                      />
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -514,9 +585,16 @@ export default function TaskModal({
                                       {/* Botão de Almoço -1h */}
                                       {c.hasLunchDiscount ? (
                                         <button
-                                          onClick={() => startTransition(async () => { await toggleCheckInLunchDiscount(c.id); })}
-                                          disabled={isPending}
-                                          className="text-[11px] font-bold bg-amber-100 hover:bg-amber-200 text-amber-800 border border-amber-300 px-1.5 py-0.5 rounded transition flex items-center gap-1 cursor-pointer"
+                                          onClick={() => {
+                                            const previousEvent = event;
+                                            onOptimisticUpdate?.(event.id, applyOptimisticToggleLunchDiscount(event, c.id));
+                                            enqueueServerAction(
+                                              () => toggleCheckInLunchDiscount(c.id),
+                                              () => onOptimisticRollback?.(event.id, previousEvent)
+                                            );
+                                          }}
+                                          disabled={String(c.id).startsWith("temp-")}
+                                          className="text-[11px] font-bold bg-amber-100 hover:bg-amber-200 text-amber-800 border border-amber-300 px-1.5 py-0.5 rounded transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
                                           title="Almoço aplicado (-1h). Clique para remover."
                                         >
                                           <span>🥪</span> -1h
@@ -531,9 +609,16 @@ export default function TaskModal({
                                         </button>
                                       ) : (
                                         <button
-                                          onClick={() => startTransition(async () => { await toggleCheckInLunchDiscount(c.id); })}
-                                          disabled={isPending}
-                                          className="text-[11px] font-bold bg-gray-50 hover:bg-amber-50 text-gray-500 hover:text-amber-700 border border-gray-200 hover:border-amber-200 px-1.5 py-0.5 rounded transition flex items-center gap-1 cursor-pointer"
+                                          onClick={() => {
+                                            const previousEvent = event;
+                                            onOptimisticUpdate?.(event.id, applyOptimisticToggleLunchDiscount(event, c.id));
+                                            enqueueServerAction(
+                                              () => toggleCheckInLunchDiscount(c.id),
+                                              () => onOptimisticRollback?.(event.id, previousEvent)
+                                            );
+                                          }}
+                                          disabled={String(c.id).startsWith("temp-")}
+                                          className="text-[11px] font-bold bg-gray-50 hover:bg-amber-50 text-gray-500 hover:text-amber-700 border border-gray-200 hover:border-amber-200 px-1.5 py-0.5 rounded transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
                                           title="Descontar 1h de almoço deste check-in"
                                         >
                                           <span>🥪</span> -1h
@@ -545,9 +630,16 @@ export default function TaskModal({
                                       </span>
 
                                       <button 
-                                        onClick={() => startTransition(async () => { await deleteCheckIn(c.id); })}
-                                        disabled={isPending}
-                                        className="text-gray-300 hover:text-red-500 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity flex items-center ml-1"
+                                        onClick={() => {
+                                          const previousEvent = event;
+                                          onOptimisticUpdate?.(event.id, applyOptimisticDeleteCheckIn(event, c.id));
+                                          enqueueServerAction(
+                                            () => deleteCheckIn(c.id),
+                                            () => onOptimisticRollback?.(event.id, previousEvent)
+                                          );
+                                        }}
+                                        disabled={String(c.id).startsWith("temp-")}
+                                        className="text-gray-300 hover:text-red-500 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity flex items-center ml-1 disabled:opacity-30"
                                         title="Excluir Check-in"
                                       >
                                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
@@ -585,9 +677,15 @@ export default function TaskModal({
 
                       {!activeEntry ? (
                         <button
-                          onClick={() => startTransition(async () => { await startTimeTracking(event.id); })}
-                          disabled={isPending}
-                          className="w-full bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 py-3 rounded-xl text-sm font-bold transition flex items-center justify-center gap-2"
+                          onClick={() => {
+                            const previousEvent = event;
+                            onOptimisticUpdate?.(event.id, applyOptimisticStartSession(event, new Date()));
+                            enqueueServerAction(
+                              () => startTimeTracking(event.id),
+                              () => onOptimisticRollback?.(event.id, previousEvent)
+                            );
+                          }}
+                          className="w-full bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 py-3 rounded-xl text-sm font-bold transition flex items-center justify-center gap-2 active:scale-[0.99]"
                         >
                           ▶️ Iniciar Sessão de Trabalho
                         </button>
@@ -609,9 +707,15 @@ export default function TaskModal({
                               })()}
                             </span>
                             <button
-                              onClick={() => startTransition(async () => { await stopTimeTracking(event.id); })}
-                              disabled={isPending}
-                              className="text-xs bg-orange-200 text-orange-800 px-3 py-1.5 rounded-lg font-bold hover:bg-orange-300 transition"
+                              onClick={() => {
+                                const previousEvent = event;
+                                onOptimisticUpdate?.(event.id, applyOptimisticStopSession(event, new Date()));
+                                enqueueServerAction(
+                                  () => stopTimeTracking(event.id),
+                                  () => onOptimisticRollback?.(event.id, previousEvent)
+                                );
+                              }}
+                              className="text-xs bg-orange-200 text-orange-800 px-3 py-1.5 rounded-lg font-bold hover:bg-orange-300 transition active:scale-[0.98]"
                             >
                               ⏹️ Encerrar Sessão
                             </button>
@@ -626,13 +730,19 @@ export default function TaskModal({
                               className="flex-1 text-sm text-gray-900 placeholder:text-orange-400 border border-orange-200 bg-white px-3 py-2 rounded-lg focus:outline-none focus:ring-2 focus:ring-orange-400 resize-none overflow-y-auto"
                             />
                             <button
-                              onClick={() => startTransition(async () => { 
-                                if (!checkInText.trim()) return;
-                                await addCheckIn(event.id, checkInText); 
+                              onClick={() => {
+                                const note = checkInText.trim();
+                                if (!note) return;
+                                const previousEvent = event;
                                 setCheckInText("");
-                              })}
-                              disabled={isPending || !checkInText.trim()}
-                              className="bg-orange-500 hover:bg-orange-600 text-white px-3 py-2 rounded-lg text-sm font-bold transition self-end h-fit"
+                                onOptimisticUpdate?.(event.id, applyOptimisticAddCheckIn(event, note, new Date()));
+                                enqueueServerAction(
+                                  () => addCheckIn(event.id, note),
+                                  () => onOptimisticRollback?.(event.id, previousEvent)
+                                );
+                              }}
+                              disabled={!checkInText.trim()}
+                              className="bg-orange-500 hover:bg-orange-600 text-white px-3 py-2 rounded-lg text-sm font-bold transition self-end h-fit disabled:opacity-50 active:scale-[0.98]"
                             >
                               Check-in
                             </button>
@@ -647,7 +757,6 @@ export default function TaskModal({
               <div className="pt-4 flex items-center justify-between border-t border-gray-100">
                 <button 
                   onClick={handleDelete}
-                  disabled={isPending}
                   className="text-red-500 hover:text-red-700 hover:bg-red-50 px-4 py-2 rounded-lg text-sm font-bold transition"
                 >
                   Excluir
@@ -662,14 +771,16 @@ export default function TaskModal({
                   <button 
                     onClick={() => {
                       const nextCompleted = !localCompleted;
+                      const previousEvent = event;
                       setLocalCompleted(nextCompleted);
-                      startTransition(async () => {
-                        await toggleScheduledTaskCompletion(event.id, nextCompleted);
-                        onClose();
-                      });
+                      onOptimisticUpdate?.(event.id, applyOptimisticCompletion(event, nextCompleted));
+                      onClose();
+                      enqueueServerAction(
+                        () => toggleScheduledTaskCompletion(event.id, nextCompleted),
+                        () => onOptimisticRollback?.(event.id, previousEvent)
+                      );
                     }}
-                    disabled={isPending}
-                    className="bg-green-600 hover:bg-green-700 text-white px-6 py-2.5 rounded-xl text-sm font-bold transition shadow-sm"
+                    className="bg-green-600 hover:bg-green-700 text-white px-6 py-2.5 rounded-xl text-sm font-bold transition shadow-sm active:scale-[0.98]"
                   >
                     {localCompleted ? 'Reabrir Tarefa' : 'Marcar Concluída'}
                   </button>
