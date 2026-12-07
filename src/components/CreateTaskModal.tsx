@@ -1,6 +1,11 @@
 import React, { useState, useTransition, useEffect } from 'react';
 import { createScheduledTask, createGoogleTask } from '@/lib/actions';
 import { DEFAULT_PROFILES, ProfileOption } from '@/lib/profiles';
+import {
+  DEFAULT_REMINDER_MINUTES,
+  REMINDER_PRESETS,
+  normalizeReminderMinutes,
+} from '@/lib/notifications';
 
 export default function CreateTaskModal({ 
   isOpen, 
@@ -19,13 +24,25 @@ export default function CreateTaskModal({
 }) {
   const [title, setTitle] = useState('');
   const [profile, setProfile] = useState(defaultProfile);
+  const [notificationsEnabled, setNotificationsEnabled] = useState(false);
+  const [reminderMinutes, setReminderMinutes] = useState<number[]>(DEFAULT_REMINDER_MINUTES);
   const [isPending, startTransition] = useTransition();
 
   useEffect(() => {
     if (isOpen) {
       setProfile(defaultProfile || 'Trabalho');
+      setNotificationsEnabled(false);
+      setReminderMinutes(DEFAULT_REMINDER_MINUTES);
     }
   }, [isOpen, defaultProfile]);
+
+  const toggleReminder = (minutes: number) => {
+    setReminderMinutes((prev) =>
+      prev.includes(minutes)
+        ? prev.filter((m) => m !== minutes)
+        : normalizeReminderMinutes([...prev, minutes])
+    );
+  };
 
   if (!isOpen || !start || !end) return null;
 
@@ -37,13 +54,15 @@ export default function CreateTaskModal({
       try {
         // 1. Create in Google Tasks
         const gTask = await createGoogleTask(title.trim());
-        // 2. Schedule it immediately in our local DB with chosen profile
+        // 2. Schedule it immediately in our local DB with chosen profile & optional iPhone notifications
         await createScheduledTask({
           googleTaskId: gTask.id,
           title: gTask.title,
           start,
           end,
           profile,
+          notificationsEnabled,
+          reminderMinutes: notificationsEnabled ? reminderMinutes : [],
         });
         setTitle('');
         onClose();
@@ -105,6 +124,63 @@ export default function CreateTaskModal({
                 );
               })}
             </div>
+          </div>
+
+          <div className="pt-2 border-t border-gray-100">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <span className="text-sm font-semibold text-gray-700 block">
+                  🔔 Notificar no iPhone
+                </span>
+                <span className="text-[11px] text-gray-500">
+                  Sincroniza alertas no Google Calendar / Calendars 5
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={isPending}
+                onClick={() => {
+                  const next = !notificationsEnabled;
+                  setNotificationsEnabled(next);
+                  if (next && reminderMinutes.length === 0) {
+                    setReminderMinutes(DEFAULT_REMINDER_MINUTES);
+                  }
+                }}
+                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-150 ease-in-out ${
+                  notificationsEnabled ? 'bg-amber-500' : 'bg-gray-200'
+                }`}
+              >
+                <span
+                  style={{ backgroundColor: '#ffffff' }}
+                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full shadow-sm ring-0 transition duration-150 ease-in-out ${
+                    notificationsEnabled ? 'translate-x-5' : 'translate-x-0'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {notificationsEnabled && (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {REMINDER_PRESETS.map((preset) => {
+                  const active = reminderMinutes.includes(preset.minutes);
+                  return (
+                    <button
+                      key={preset.minutes}
+                      type="button"
+                      disabled={isPending}
+                      onClick={() => toggleReminder(preset.minutes)}
+                      className={`px-2.5 py-1 rounded-full text-xs font-semibold border transition ${
+                        active
+                          ? 'bg-amber-500 text-white border-amber-500 shadow-2xs'
+                          : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
           
           <div className="pt-4 flex justify-end gap-3">

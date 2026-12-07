@@ -1,5 +1,10 @@
 import { getSemanticColor } from "@/lib/colors";
 import { googleApiCache, GOOGLE_CACHE_TTL_MS } from "@/lib/googleCache";
+import {
+  MirrorTaskInput,
+  buildGoogleCalendarEventPayload,
+  isAgendaOttoMirrorEvent,
+} from "@/lib/notifications";
 
 function resolveCacheScope(accessToken: string, userScope?: string): string {
   return userScope || accessToken.slice(-16);
@@ -10,6 +15,14 @@ export function invalidateGoogleTasksCache(userScope?: string): void {
     googleApiCache.invalidatePrefix(`google-tasks:${userScope}`);
   } else {
     googleApiCache.invalidatePrefix("google-tasks:");
+  }
+}
+
+export function invalidateGoogleCalendarCache(userScope?: string): void {
+  if (userScope) {
+    googleApiCache.invalidatePrefix(`google-calendar:${userScope}`);
+  } else {
+    googleApiCache.invalidatePrefix("google-calendar:");
   }
 }
 
@@ -24,6 +37,8 @@ export interface CalendarEvent {
   completed?: boolean;
   hasCounter?: boolean;
   hasMonthlyCounter?: boolean;
+  notificationsEnabled?: boolean;
+  reminderMinutes?: number[];
   count?: number;
   totalCount?: number;
   rrule?: string;
@@ -77,9 +92,9 @@ export async function getCalendarEvents(
         
         const rawEvents = data.items || [];
         
-        // 3. Map to domain format and filter invalid ones
+        // 3. Map to domain format and filter invalid ones (and Agenda Otto mirror events)
         return rawEvents
-          .filter((e: any) => e.start && e.end) // Remove completely malformed
+          .filter((e: any) => e.start && e.end && !isAgendaOttoMirrorEvent(e))
           .map((e: any): CalendarEvent | null => {
             const startStr = e.start.dateTime || e.start.date;
             const endStr = e.end.dateTime || e.end.date;
@@ -167,4 +182,78 @@ export interface TaskList {
 export async function getGoogleTaskLists(accessToken: string, userScope?: string): Promise<TaskList[]> {
   const { taskLists } = await getGoogleTasksAndLists(accessToken, userScope);
   return taskLists;
+}
+
+export async function upsertGoogleCalendarMirrorEvent(
+  accessToken: string,
+  task: MirrorTaskInput,
+  existingEventId?: string | null,
+  userScope?: string
+): Promise<string> {
+  const payload = buildGoogleCalendarEventPayload(task);
+  const headers = {
+    Authorization: `Bearer ${accessToken}`,
+    "Content-Type": "application/json",
+  };
+
+  if (existingEventId) {
+    const patchRes = await fetch(
+      `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(existingEventId)}`,
+      {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify(payload),
+      }
+    );
+
+    if (patchRes.ok) {
+      const updated = await patchRes.json();
+      invalidateGoogleCalendarCache(userScope);
+      return updated.id || existingEventId;
+    }
+
+    // If the user deleted the mirror manually in Google Calendar (404/410), recreate it
+    if (patchRes.status !== 404 && patchRes.status !== 410) {
+      throw new Error(`Failed to update Google Calendar mirror event: ${patchRes.status} ${patchRes.statusText}`);
+    }
+  }
+
+  const createRes = await fetch(
+    "https://www.googleapis.com/calendar/v3/calendars/primary/events",
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    }
+  );
+
+  if (!createRes.ok) {
+    throw new Error(`Failed to create Google Calendar mirror event: ${createRes.status} ${createRes.statusText}`);
+  }
+
+  const created = await createRes.json();
+  invalidateGoogleCalendarCache(userScope);
+  return created.id;
+}
+
+export async function deleteGoogleCalendarMirrorEvent(
+  accessToken: string,
+  googleEventId: string,
+  userScope?: string
+): Promise<void> {
+  const res = await fetch(
+    `https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(googleEventId)}`,
+    {
+      method: "DELETE",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+
+  if (!res.ok && res.status !== 404 && res.status !== 410) {
+    throw new Error(`Failed to delete Google Calendar mirror event: ${res.status} ${res.statusText}`);
+  }
+
+  invalidateGoogleCalendarCache(userScope);
 }

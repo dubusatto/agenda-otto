@@ -14,9 +14,15 @@ import {
   toggleCheckInLunchDiscount,
   toggleScheduledTaskCounterMode,
   toggleScheduledTaskMonthlyCounter,
+  updateScheduledTaskNotifications,
   setScheduledTaskCount,
   updateScheduledTaskProfile
 } from "@/lib/actions";
+import {
+  DEFAULT_REMINDER_MINUTES,
+  REMINDER_PRESETS,
+  normalizeReminderMinutes,
+} from "@/lib/notifications";
 import {
   applyOptimisticStartSession,
   applyOptimisticStopSession,
@@ -122,6 +128,8 @@ export default function TaskModal({
   const [checkInText, setCheckInText] = useState("");
   const [localHasCounter, setLocalHasCounter] = useState<boolean>(false);
   const [localHasMonthlyCounter, setLocalHasMonthlyCounter] = useState<boolean>(false);
+  const [localNotificationsEnabled, setLocalNotificationsEnabled] = useState<boolean>(false);
+  const [localReminderMinutes, setLocalReminderMinutes] = useState<number[]>(DEFAULT_REMINDER_MINUTES);
   const [localCount, setLocalCount] = useState<number>(0);
   const [localTotalCount, setLocalTotalCount] = useState<number>(0);
   const [localCompleted, setLocalCompleted] = useState<boolean>(false);
@@ -145,6 +153,12 @@ export default function TaskModal({
     if (event) {
       setLocalHasCounter(!!event.hasCounter);
       setLocalHasMonthlyCounter(!!event.hasMonthlyCounter);
+      setLocalNotificationsEnabled(!!event.notificationsEnabled);
+      setLocalReminderMinutes(
+        event.reminderMinutes && event.reminderMinutes.length > 0
+          ? event.reminderMinutes
+          : DEFAULT_REMINDER_MINUTES
+      );
       setLocalCount(event.count || 0);
       setLocalTotalCount(event.totalCount || 0);
       setLocalCompleted(!!event.completed);
@@ -378,6 +392,94 @@ export default function TaskModal({
                   </button>
                 </div>
               )}
+
+              {/* Selective iPhone / Google Calendar Notifications Section */}
+              <div className="pt-4 border-t border-gray-100">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <span className="text-sm font-semibold text-gray-700 block">
+                      🔔 Notificar no iPhone
+                    </span>
+                    <span className="text-[11px] text-gray-500">
+                      Espelha alertas no Google Calendar / Calendars 5
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextEnabled = !localNotificationsEnabled;
+                      const nextReminders =
+                        nextEnabled && localReminderMinutes.length === 0
+                          ? DEFAULT_REMINDER_MINUTES
+                          : localReminderMinutes;
+                      const baseTaskId = event.id.split('-')[0];
+                      setLocalNotificationsEnabled(nextEnabled);
+                      setLocalReminderMinutes(nextReminders);
+                      onOptimisticSeriesUpdate?.(baseTaskId, {
+                        notificationsEnabled: nextEnabled,
+                        reminderMinutes: nextEnabled ? nextReminders : [],
+                      });
+                      enqueueServerAction(() =>
+                        updateScheduledTaskNotifications(
+                          event.id,
+                          nextEnabled,
+                          nextEnabled ? nextReminders : []
+                        )
+                      );
+                    }}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-150 ease-in-out ${
+                      localNotificationsEnabled ? 'bg-amber-500' : 'bg-gray-200'
+                    }`}
+                    title={
+                      localNotificationsEnabled
+                        ? 'Desativar notificações no iPhone'
+                        : 'Ativar notificações no iPhone (1h e 30 min)'
+                    }
+                  >
+                    <span
+                      style={{ backgroundColor: '#ffffff' }}
+                      className={`pointer-events-none inline-block h-5 w-5 transform rounded-full shadow-sm ring-0 transition duration-150 ease-in-out ${
+                        localNotificationsEnabled ? 'translate-x-5' : 'translate-x-0'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                {localNotificationsEnabled && (
+                  <div className="mt-2.5 flex flex-wrap gap-1.5">
+                    {REMINDER_PRESETS.map((preset) => {
+                      const active = localReminderMinutes.includes(preset.minutes);
+                      return (
+                        <button
+                          key={preset.minutes}
+                          type="button"
+                          onClick={() => {
+                            const nextReminders = active
+                              ? localReminderMinutes.filter((m) => m !== preset.minutes)
+                              : normalizeReminderMinutes([...localReminderMinutes, preset.minutes]);
+                            const baseTaskId = event.id.split('-')[0];
+                            setLocalReminderMinutes(nextReminders);
+                            onOptimisticSeriesUpdate?.(baseTaskId, {
+                              notificationsEnabled: true,
+                              reminderMinutes: nextReminders,
+                            });
+                            enqueueServerAction(() =>
+                              updateScheduledTaskNotifications(event.id, true, nextReminders)
+                            );
+                          }}
+                          className={`px-2.5 py-1 rounded-full text-xs font-semibold border transition ${
+                            active
+                              ? 'bg-amber-500 text-white border-amber-500 shadow-2xs'
+                              : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
 
               {/* Monthly Recurring Task Counter Section (Opt-in for recurring tasks) */}
               {event.rrule && (

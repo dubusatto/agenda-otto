@@ -94,6 +94,14 @@ function CustomEvent({ event }: any) {
           {profileMeta.icon}
         </span>
       )}
+      {event.notificationsEnabled && (
+        <span
+          title="Notificação no iPhone ativada"
+          className="shrink-0 text-[10px] leading-none"
+        >
+          🔔
+        </span>
+      )}
       <span className="font-bold text-[11px] truncate">{event.title}</span>
     </div>
   );

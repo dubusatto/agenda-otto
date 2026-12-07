@@ -13,6 +13,8 @@ export interface ScheduledTaskInput {
   completed?: boolean;
   hasCounter?: boolean;
   hasMonthlyCounter?: boolean;
+  notificationsEnabled?: boolean;
+  reminderMinutes?: number[];
   rrule?: string | null;
   exdates?: Date[];
   instances?: {
@@ -69,6 +71,8 @@ export function expandScheduledTaskOccurrences(
 ): CalendarEvent[] {
   const hasCounter = !!st.hasCounter;
   const hasMonthlyCounter = !!st.hasMonthlyCounter;
+  const notificationsEnabled = !!st.notificationsEnabled;
+  const reminderMinutes = st.reminderMinutes || [];
 
   const nonRecurringInstance =
     st.instances && st.instances.length > 0
@@ -97,6 +101,8 @@ export function expandScheduledTaskOccurrences(
     completed: isCompleted,
     hasCounter,
     hasMonthlyCounter,
+    notificationsEnabled,
+    reminderMinutes,
     count: nonRecurringCount,
     totalCount: baseMonthlyCount,
     rrule: st.rrule || undefined,
@@ -141,6 +147,8 @@ export function expandScheduledTaskOccurrences(
           completed: instCompleted,
           hasCounter,
           hasMonthlyCounter,
+          notificationsEnabled,
+          reminderMinutes,
           count: instCount,
           totalCount: monthlyTotalCount,
           timeEntries: instance?.timeEntries || [],

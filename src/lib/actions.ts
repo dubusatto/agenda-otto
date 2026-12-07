@@ -6,7 +6,12 @@ import { authOptions } from "@/lib/auth";
 import { revalidatePath } from "next/cache";
 import { after } from "next/server";
 import { scheduleCurriculoSync, syncOfficialCurriculumMd } from "@/lib/curriculoSync";
-import { invalidateGoogleTasksCache } from "@/lib/google";
+import {
+  deleteGoogleCalendarMirrorEvent,
+  invalidateGoogleTasksCache,
+  upsertGoogleCalendarMirrorEvent,
+} from "@/lib/google";
+import { normalizeReminderMinutes } from "@/lib/notifications";
 
 function runInBackground(fn: () => Promise<unknown>): void {
   if (process.env.NODE_ENV === "test" || process.env.VITEST) {
@@ -96,6 +101,8 @@ export async function createScheduledTask(data: {
   start: Date;
   end: Date;
   profile?: string;
+  notificationsEnabled?: boolean;
+  reminderMinutes?: number[];
 }) {
   const session = await getServerSession(authOptions);
   
@@ -113,8 +120,12 @@ export async function createScheduledTask(data: {
   const newColor = getLeastUsedColor(usedColors);
 
   const normalizedProfile = (data.profile || "Trabalho").trim() || "Trabalho";
+  const notificationsEnabled = Boolean(data.notificationsEnabled);
+  const reminderMinutes = notificationsEnabled
+    ? normalizeReminderMinutes(data.reminderMinutes || [60, 30])
+    : [];
 
-  const task = await prisma.scheduledTask.create({
+  let task = await prisma.scheduledTask.create({
     data: {
       googleTaskId: data.googleTaskId,
       title: data.title,
@@ -122,9 +133,35 @@ export async function createScheduledTask(data: {
       end: data.end,
       profile: normalizedProfile,
       color: newColor,
+      notificationsEnabled,
+      reminderMinutes,
       userEmail: session.user.email,
     }
   });
+
+  if (notificationsEnabled && session.accessToken) {
+    try {
+      const googleCalendarEventId = await upsertGoogleCalendarMirrorEvent(
+        session.accessToken,
+        {
+          id: task.id,
+          title: task.title,
+          start: task.start,
+          end: task.end,
+          rrule: task.rrule,
+          reminderMinutes,
+        },
+        null,
+        session.user.email
+      );
+      task = await prisma.scheduledTask.update({
+        where: { id: task.id },
+        data: { googleCalendarEventId },
+      });
+    } catch (err) {
+      console.error("Failed to create Google Calendar mirror event:", err);
+    }
+  }
 
   revalidatePath("/");
   return task;
@@ -327,6 +364,32 @@ export async function updateScheduledTaskTime(id: string, start: Date, end: Date
     data: { start, end },
   });
 
+  if (updated.notificationsEnabled && session.accessToken) {
+    const accessToken = session.accessToken;
+    const userEmail = session.user.email;
+    runInBackground(async () => {
+      const eventId = await upsertGoogleCalendarMirrorEvent(
+        accessToken,
+        {
+          id: updated.id,
+          title: updated.title,
+          start: updated.start,
+          end: updated.end,
+          rrule: updated.rrule,
+          reminderMinutes: updated.reminderMinutes,
+        },
+        updated.googleCalendarEventId,
+        userEmail
+      );
+      if (eventId !== updated.googleCalendarEventId) {
+        await prisma.scheduledTask.update({
+          where: { id: updated.id },
+          data: { googleCalendarEventId: eventId },
+        });
+      }
+    });
+  }
+
   revalidatePath("/");
   return updated;
 }
@@ -345,6 +408,32 @@ export async function updateScheduledTaskRecurrence(id: string, rrule: string | 
     data: { rrule },
   });
 
+  if (updated.notificationsEnabled && session.accessToken) {
+    const accessToken = session.accessToken;
+    const userEmail = session.user.email;
+    runInBackground(async () => {
+      const eventId = await upsertGoogleCalendarMirrorEvent(
+        accessToken,
+        {
+          id: updated.id,
+          title: updated.title,
+          start: updated.start,
+          end: updated.end,
+          rrule: updated.rrule,
+          reminderMinutes: updated.reminderMinutes,
+        },
+        updated.googleCalendarEventId,
+        userEmail
+      );
+      if (eventId !== updated.googleCalendarEventId) {
+        await prisma.scheduledTask.update({
+          where: { id: updated.id },
+          data: { googleCalendarEventId: eventId },
+        });
+      }
+    });
+  }
+
   revalidatePath("/");
   return updated;
 }
@@ -361,6 +450,13 @@ export async function deleteScheduledTask(id: string) {
   await prisma.scheduledTask.delete({
     where: { id: baseId }
   });
+
+  if (task.googleCalendarEventId && session.accessToken) {
+    const accessToken = session.accessToken;
+    const mirrorId = task.googleCalendarEventId;
+    const userEmail = session.user.email;
+    runInBackground(() => deleteGoogleCalendarMirrorEvent(accessToken, mirrorId, userEmail));
+  }
 
   scheduleCurriculoSync();
   revalidatePath("/");
@@ -915,6 +1011,59 @@ export async function toggleScheduledTaskMonthlyCounter(
   const updated = await prisma.scheduledTask.update({
     where: { id: baseId },
     data: { hasMonthlyCounter },
+  });
+
+  revalidatePath("/");
+  return updated;
+}
+
+export async function updateScheduledTaskNotifications(
+  id: string,
+  notificationsEnabled: boolean,
+  reminderMinutes: number[]
+) {
+  const session = await getServerSession(authOptions);
+  if (!session || !session.user?.email) throw new Error("Unauthorized");
+
+  const baseId = id.split("-")[0];
+  const task = await prisma.scheduledTask.findUnique({ where: { id: baseId } });
+  if (!task || task.userEmail !== session.user.email) {
+    throw new Error("Unauthorized");
+  }
+
+  const normalized = normalizeReminderMinutes(reminderMinutes);
+  let googleCalendarEventId = task.googleCalendarEventId;
+
+  if (notificationsEnabled && session.accessToken) {
+    googleCalendarEventId = await upsertGoogleCalendarMirrorEvent(
+      session.accessToken,
+      {
+        id: task.id,
+        title: task.title,
+        start: task.start,
+        end: task.end,
+        rrule: task.rrule,
+        reminderMinutes: normalized,
+      },
+      task.googleCalendarEventId,
+      session.user.email
+    );
+  } else if (!notificationsEnabled && task.googleCalendarEventId && session.accessToken) {
+    await deleteGoogleCalendarMirrorEvent(
+      session.accessToken,
+      task.googleCalendarEventId,
+      session.user.email
+    );
+    googleCalendarEventId = null;
+  }
+
+  const updated = await prisma.scheduledTask.update({
+    where: { id: baseId },
+    data: {
+      notificationsEnabled,
+      reminderMinutes: normalized,
+      googleCalendarEventId,
+    },
   });
 
   revalidatePath("/");
