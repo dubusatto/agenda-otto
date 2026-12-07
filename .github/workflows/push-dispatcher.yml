@@ -1,0 +1,30 @@
+name: Web Push Notification Dispatcher
+
+on:
+  schedule:
+    # Roda a cada 5 minutos para disparar lembretes Web Push da Agenda Edu (Vercel responde em <1s)
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+jobs:
+  dispatch-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Dispatch due Web Push reminders
+        env:
+          AGENDA_URL: ${{ vars.AGENDA_URL || secrets.AGENDA_URL }}
+          PUSH_CRON_SECRET: ${{ secrets.PUSH_CRON_SECRET }}
+        run: |
+          if [ -z "${AGENDA_URL}" ] || [ -z "${PUSH_CRON_SECRET}" ]; then
+            echo "Configure AGENDA_URL e PUSH_CRON_SECRET nos Secrets do repositório para ativar o dispatcher."
+            exit 0
+          fi
+          URL="${AGENDA_URL%/}/api/push/dispatch"
+          HTTP_CODE=$(curl -sS -X POST -o /tmp/push_resp.json -w "%{http_code}" --max-time 25 \
+            -H "Authorization: Bearer ${PUSH_CRON_SECRET}" \
+            "${URL}")
+          echo "HTTP ${HTTP_CODE}: $(cat /tmp/push_resp.json)"
+          if [ "${HTTP_CODE}" != "200" ]; then
+            exit 1
+          fi

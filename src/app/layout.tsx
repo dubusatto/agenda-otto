@@ -15,6 +15,12 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "Agenda Edu",
   description: "Agenda pessoal unificada com controle de tarefas, tempo e metas diárias",
+  manifest: "/manifest.json",
+  appleWebApp: {
+    capable: true,
+    title: "Agenda Edu",
+    statusBarStyle: "default",
+  },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

@@ -121,3 +121,19 @@ model CurriculumSuggestion {
   createdAt      DateTime           @default(now())
   resolvedAt     DateTime?
 }
+
+model PushSubscription {
+  id        String   @id @default(cuid())
+  userEmail String
+  endpoint  String   @unique
+  p256dh    String
+  auth      String
+  userAgent String?
+  createdAt DateTime @default(now())
+}
+
+model SentNotification {
+  id       String   @id @default(cuid())
+  dedupKey String   @unique
+  sentAt   DateTime @default(now())
+}

@@ -6,6 +6,7 @@ import { getScheduledTasks, getCurriculumData, getCalendarProfiles } from "@/lib
 import DashboardClient from "@/components/DashboardClient";
 import ThemeToggle from "@/components/ThemeToggle";
 import CurriculumModal from "@/components/CurriculumModal";
+import PushNotificationButton from "@/components/PushNotificationButton";
 import { subMonths, addMonths } from "date-fns";
 import { expandScheduledTaskOccurrences } from "@/lib/recurrence";
 
@@ -72,6 +73,7 @@ export default async function Dashboard() {
           <h1 className="text-base lg:text-xl font-bold text-gray-900 tracking-tight">Agenda Edu</h1>
         </div>
         <div className="flex items-center gap-2 lg:gap-3">
+          <PushNotificationButton />
           <CurriculumModal initialData={curriculumData} />
           <ThemeToggle />
           <div className="text-xs lg:text-sm text-gray-600 font-medium bg-gray-50 px-2.5 py-1 lg:px-3 lg:py-1.5 rounded-full border border-gray-200 truncate max-w-[140px] lg:max-w-none">
